@@ -96,6 +96,43 @@ _client = httpx.AsyncClient(timeout=20, headers={"User-Agent": "bilkatogo-mcp/0.
 _jwt: tuple[str, float] | None = None
 
 
+log = logging.getLogger("bilkatogo")
+RETRY_DELAY = float(os.environ.get("BILKATOGO_RETRY_DELAY", "0.5"))
+
+
+def _describe(resp: httpx.Response) -> str:
+    """What came back, for the log and for the message: status, type, size and the start of the body."""
+    start = " ".join(resp.text.split())[:120]
+    summary = f"HTTP {resp.status_code}, {resp.headers.get('content-type') or 'no content type'}, {len(resp.content)} bytes"
+    return summary + (f", starts with {start!r}" if start else ", empty body")
+
+
+async def _request_json(method: str, url: str, what: str, **kwargs) -> tuple[httpx.Response, dict]:
+    """One call to an upstream service that must answer with a JSON object.
+
+    A connection failure, a server error (5xx) or an answer that is not JSON gets a second try after a
+    short wait; if that fails too, say what came back (and log it) instead of crashing on the parse.
+    """
+    problem = ""
+    for attempt in (1, 2):
+        try:
+            resp = await _client.request(method, url, **kwargs)
+        except httpx.HTTPError as exc:
+            problem = f"{type(exc).__name__} while connecting"
+        else:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and resp.status_code < 500:
+                return resp, data
+            problem = _describe(resp)
+        log.warning("%s: attempt %d failed: %s", what, attempt, problem)
+        if attempt == 1:
+            await asyncio.sleep(RETRY_DELAY)
+    raise ToolError(f"{what} did not answer properly ({problem}). It may be down or limiting requests; try again in a few minutes.")
+
+
 class AuthError(ToolError):
     """Login problems; a ToolError so the message reaches the model instead of a generic crash text."""
 
@@ -126,8 +163,10 @@ def _save_state(login_token: str) -> None:
 
 async def _exchange(login_token: str) -> str | None:
     """Gigya login_token -> JWT, or None if Gigya rejects the token."""
-    resp = await _client.post(
+    resp, data = await _request_json(
+        "POST",
         GIGYA_URL,
+        "The Gigya login service",
         data={
             "apiKey": GIGYA_API_KEY,
             "httpStatusCodes": "true",
@@ -135,14 +174,15 @@ async def _exchange(login_token: str) -> str | None:
             "expiration": JWT_LIFETIME,
         },
     )
-    data = resp.json()
     return data.get("id_token") if resp.status_code == 200 else None
 
 
 async def _password_login() -> str:
     """Log in with email + password and return the new login_token."""
-    resp = await _client.post(
+    resp, data = await _request_json(
+        "POST",
         GIGYA_LOGIN_URL,
+        "The Gigya login service",
         data={
             "loginID": EMAIL,
             "password": PASSWORD,
@@ -150,7 +190,6 @@ async def _password_login() -> str:
             "httpStatusCodes": "true",
         },
     )
-    data = resp.json()
     token = (data.get("sessionInfo") or {}).get("cookieValue")
     if resp.status_code != 200 or not token:
         raise AuthError(
@@ -207,10 +246,13 @@ def _not_logged_in(data: dict) -> bool:
 async def _shop(path: str, params: dict | None = None) -> dict:
     for attempt in (1, 2):
         jwt, _ = await _get_jwt(force=attempt == 2)
-        resp = await _client.get(
-            f"{SHOP}/{path}", params={"u": "w", **(params or {})}, headers={"jwt_token": jwt}
+        resp, data = await _request_json(
+            "GET",
+            f"{SHOP}/{path}",
+            "The BilkaToGo shop",
+            params={"u": "w", **(params or {})},
+            headers={"jwt_token": jwt},
         )
-        data = resp.json()
         # An unauthenticated call still answers 200 with {"msg": ..., "code": ..., "uid": -1}. Other
         # errors (for example "order not found") carry msg and code too but your own uid.
         if resp.status_code != 401 and not _not_logged_in(data):
@@ -645,8 +687,10 @@ async def search_products(
         filters += f" AND inStockStore:{STORE_ID}"
     if only_offers:
         filters += f" AND isInOffer:{STORE_ID}"
-    resp = await _client.post(
+    resp, data = await _request_json(
+        "POST",
         ALGOLIA_URL,
+        "The product search",
         headers=ALGOLIA_HEADERS,
         json={
             "query": query,
@@ -655,15 +699,32 @@ async def search_products(
             "filters": filters,
         },
     )
-    resp.raise_for_status()
-    return [_product(h) for h in resp.json().get("hits", [])]
+    if resp.status_code != 200:
+        raise ToolError(f"The product search refused the request (HTTP {resp.status_code}): {data.get('message')}")
+    return [_product(h) for h in data.get("hits", [])]
 
 
 MAX_PRODUCT_IDS = 50
 
 
+def _id_list(value) -> list[str]:
+    """Product ids as strings. Some clients send a list as text ("1, 2" or "[1, 2]"); accept that too."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = None
+        else:
+            value = [part for part in re.split(r"[,\s]+", text) if part]
+    if not isinstance(value, list) or not all(isinstance(i, (str, int)) and not isinstance(i, bool) for i in value):
+        raise ToolError("product_ids must be a list of product ids, for example [19789, 40258].")
+    return [str(i).strip() for i in value]
+
+
 @mcp.tool()
-async def get_products(product_ids: list[str | int]) -> list[dict]:
+async def get_products(product_ids: list[str | int] | str) -> list[dict]:
     """Look up known product ids at once (for example BilkaToGo ids already stored against a Grocy
     product), without a text search. At most 50 ids per call. For each id, in the order given:
     `price` is what one item costs now (`regular_price`, `saving` and `saving_percent` show a price
@@ -671,8 +732,9 @@ async def get_products(product_ids: list[str | int]) -> list[dict]:
     sold_here false and cannot be ordered), and `offer` is the best deal for one item: its `price`,
     what it `requires` (null, "member", or "buy N") and `valid_to`; its `label` is null for a plain
     price cut that the shop gives no name. `plus_offer` and `mix_offer` have
-    the details. An id that no longer exists comes back as {"product_id": ..., "found": false}."""
-    ids = [str(i).strip() for i in product_ids]
+    the details. An id that no longer exists comes back as {"product_id": ..., "found": false}. Send a
+    list of ids (a comma-separated string works too)."""
+    ids = _id_list(product_ids)
     if len(ids) > MAX_PRODUCT_IDS:
         raise ToolError(f"Send at most {MAX_PRODUCT_IDS} product ids per call (got {len(ids)}); split the list.")
     if not ids:

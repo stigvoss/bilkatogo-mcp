@@ -21,6 +21,7 @@ def load_server(monkeypatch, tmp_path):
         for name in LOGIN_ENV:
             monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("MCP_API_KEY", API_KEY)
+        monkeypatch.setenv("BILKATOGO_RETRY_DELAY", "0")  # no waiting between the two tries in tests
         monkeypatch.setenv("BILKATOGO_STATE_FILE", str(tmp_path / "session.json"))
         for name, value in env.items():
             monkeypatch.setenv(name, value)
