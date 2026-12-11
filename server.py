@@ -107,12 +107,26 @@ def _describe(resp: httpx.Response) -> str:
     return summary + (f", starts with {start!r}" if start else ", empty body")
 
 
+BLOCK_COOLDOWN = float(os.environ.get("BILKATOGO_BLOCK_COOLDOWN", "120"))
+_blocked: dict[str, tuple[float, int]] = {}  # service -> (do not ask again before, the status it refused with)
+
+
 async def _request_json(method: str, url: str, what: str, **kwargs) -> tuple[httpx.Response, dict]:
     """One call to an upstream service that must answer with a JSON object.
 
     A connection failure, a server error (5xx) or an answer that is not JSON gets a second try after a
     short wait; if that fails too, say what came back (and log it) instead of crashing on the parse.
+
+    A refusal (403 or 429 without a JSON body, such as a web server's "403 Forbidden" page) is a block or
+    a rate limit, not a glitch: it is not retried, and the service is left alone for BLOCK_COOLDOWN seconds
+    so that an agent retrying does not make it worse.
     """
+    until, status = _blocked.get(what, (0.0, 0))
+    if until > time.monotonic():
+        raise ToolError(
+            f"{what} refused this server's requests a moment ago (HTTP {status}), so it is not being asked "
+            f"again for {int(until - time.monotonic()) + 1} more seconds. Try again after that."
+        )
     problem = ""
     for attempt in (1, 2):
         try:
@@ -127,10 +141,18 @@ async def _request_json(method: str, url: str, what: str, **kwargs) -> tuple[htt
             if isinstance(data, dict) and resp.status_code < 500:
                 return resp, data
             problem = _describe(resp)
+            if resp.status_code in (403, 429):
+                log.warning("%s: refused, not retrying: %s", what, problem)
+                _blocked[what] = (time.monotonic() + BLOCK_COOLDOWN, resp.status_code)
+                raise ToolError(
+                    f"{what} is refusing this server's requests ({problem}). It looks blocked or rate-limited "
+                    f"from this address, so asking again now would only make it worse; it will not be asked "
+                    f"again for {BLOCK_COOLDOWN:g} seconds."
+                )
         log.warning("%s: attempt %d failed: %s", what, attempt, problem)
         if attempt == 1:
             await asyncio.sleep(RETRY_DELAY)
-    raise ToolError(f"{what} did not answer properly ({problem}). It may be down or limiting requests; try again in a few minutes.")
+    raise ToolError(f"{what} did not answer properly ({problem}). It may be down; try again in a few minutes.")
 
 
 class AuthError(ToolError):
