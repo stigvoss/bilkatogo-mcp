@@ -215,6 +215,24 @@ That gives the image the tags `1.2.0`, `1.2` and `1` (and `sha-<commit>`); `late
 Use the full version in `compose.yaml` to pin a release: `ghcr.io/stigvoss/bilkatogo-mcp:1.2.0`. A tag that is
 not valid semver publishes nothing under a version (the action only warns), so check the Actions run.
 
+## Troubleshooting
+
+Tools that call the shop fail with `The BilkaToGo shop did not answer properly …` or `… is refusing this
+server's requests (HTTP 403 …)`. The log line before it says what the shop returned (status, content type,
+size and the start of the body). A bare `403 Forbidden` page from the shop's web server means it is blocking or
+rate-limiting this server's address; the server then leaves the shop alone for `BILKATOGO_BLOCK_COOLDOWN`
+seconds (default 120) instead of asking again. To see what the shop says to the container right now:
+
+    docker compose exec bilkatogo-mcp python -c "import httpx; r = httpx.get('https://api.bilkatogo.dk/api/shop/v6/Cart?u=w', headers={'User-Agent': 'bilkatogo-mcp/0.2'}); print(r.status_code, r.headers.get('content-type'), len(r.content))"
+
+`200 application/json …` means this address is not blocked at the moment; `403 text/html 118` means it is. The
+address the shop sees is the one the container reaches the internet from, not the proxy's:
+
+    docker compose exec bilkatogo-mcp python -c "import httpx; print(httpx.get('https://api.ipify.org').text)"
+
+A block is not something the server can fix. Wait, and check that nothing else is calling the shop from the same
+address.
+
 ## Development
 
     uv sync                 # installs runtime + dev dependencies

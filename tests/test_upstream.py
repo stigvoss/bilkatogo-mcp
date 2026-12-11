@@ -94,6 +94,60 @@ async def test_what_came_back_is_logged_so_the_next_failure_explains_itself(serv
     assert "jwt" not in " ".join(lines)  # the session token is never logged
 
 
+# ---- a refusal is not a glitch: no retry, and a cooldown so that nobody hammers it -------------------
+FORBIDDEN = "<html> <head><title>403 Forbidden</title></head> <body> <center><h1>403 Forbidden</h1></center> </body> </html>"
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_a_refusal_is_not_retried_and_says_what_it_looks_like(server, status):
+    _answers(server, _html(status, FORBIDDEN))
+    with pytest.raises(ToolError) as error:
+        await server.get_cart()
+    message = str(error.value)
+    assert f"HTTP {status}, text/html" in message and "403 Forbidden" in message
+    assert "blocked or rate-limited" in message and "only make it worse" in message
+    assert len(server.requests) == 1  # asked once, not twice
+
+
+async def test_after_a_refusal_the_shop_is_left_alone_for_a_while(server):
+    _answers(server, _html(403, FORBIDDEN), httpx.Response(200, json=CART))
+    with pytest.raises(ToolError, match="refusing this server's requests"):
+        await server.get_cart()
+    with pytest.raises(ToolError, match=r"refused this server's requests a moment ago \(HTTP 403\).*more seconds") as error:
+        await server.get_delivery_date()
+    assert len(server.requests) == 1  # the second call never left the server
+    assert "120 more seconds" in str(error.value) or "119 more seconds" in str(error.value)
+
+
+async def test_the_shop_is_asked_again_when_the_cooldown_is_over(server):
+    _answers(server, _html(403, FORBIDDEN), httpx.Response(200, json=CART))
+    with pytest.raises(ToolError):
+        await server.get_cart()
+    until, status = server._blocked["The BilkaToGo shop"]
+    server._blocked["The BilkaToGo shop"] = (until - 1000, status)  # the cooldown has passed
+    assert (await server.get_cart())["lines"] == []
+    assert len(server.requests) == 2
+
+
+async def test_a_refusal_by_the_shop_does_not_stop_the_other_services(server):
+    _answers(server, _html(403, FORBIDDEN), httpx.Response(403, json={"errorCode": 403005}))
+    with pytest.raises(ToolError):
+        await server.get_cart()
+    assert await server._exchange("some-token") is None  # the login service is a different service
+
+
+async def test_a_refusal_is_logged_once_and_a_server_error_is_still_retried(server, caplog):
+    _answers(server, _html(403, FORBIDDEN))
+    with caplog.at_level(logging.WARNING, logger="bilkatogo"), pytest.raises(ToolError):
+        await server.get_cart()
+    assert [r.getMessage() for r in caplog.records if "refused, not retrying: HTTP 403" in r.getMessage()]
+    _answers(server, _html(503))
+    server._blocked.clear()
+    with pytest.raises(ToolError, match="did not answer properly"):
+        await server.get_cart()
+    assert len(server.requests) == 2  # a 503 is retried
+
+
 # ---- the login service and the product search -------------------------------------------------------
 async def test_a_bad_answer_from_the_login_service_is_reported(server):
     _answers(server, _html(500))
